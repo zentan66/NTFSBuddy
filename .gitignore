@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.swiftpm/
+.vendor/
+dist/
+*.xcodeproj
+xcuserdata/
+DerivedData/
+*.dmg
+*.img

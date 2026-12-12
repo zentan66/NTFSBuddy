@@ -1,0 +1,1091 @@
+diff --git a/libntfs-3g/unix_io.c b/libntfs-3g/unix_io.c
+index 5495a6a..b8fdfcf 100644
+--- a/libntfs-3g/unix_io.c
++++ b/libntfs-3g/unix_io.c
+@@ -7,16 +7,6 @@
+  * modify it under the terms of the GNU General Public License as published
+  * by the Free Software Foundation; either version 2 of the License, or
+  * (at your option) any later version.
+- *
+- * This program/include file is distributed in the hope that it will be
+- * useful, but WITHOUT ANY WARRANTY; without even the implied warranty
+- * of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- *
+- * You should have received a copy of the GNU General Public License
+- * along with this program (in the main directory of the NTFS-3G
+- * distribution in the file COPYING); if not, write to the Free Software
+- * Foundation,Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -30,6 +20,7 @@
+ #include <stdlib.h>
+ #endif
+ #ifdef HAVE_STRING_H
++#include <stdlib.h>
+ #include <string.h>
+ #endif
+ #ifdef HAVE_ERRNO_H
+@@ -57,6 +48,12 @@
+ #include <linux/fs.h>
+ #endif
+ 
++#if defined(__APPLE__) || defined(__DARWIN__)
++#include <sys/disk.h>
++#include <pthread.h>
++#include <stdint.h>
++#endif
++
+ #include "types.h"
+ #include "mst.h"
+ #include "debug.h"
+@@ -64,39 +61,71 @@
+ #include "logging.h"
+ #include "misc.h"
+ 
+-#define DEV_FD(dev)	(*(int *)dev->d_private)
+-
+-/* Define to nothing if not present on this system. */
+ #ifndef O_EXCL
+ #	define O_EXCL 0
+ #endif
+ 
+-/**
+- * fsync replacement which makes every effort to try to get the data down to
+- * disk, using different means for different operating systems. Specifically,
+- * it issues the proper fcntl for Mac OS X or does fsync where it is available
+- * or as a last resort calls the fsync function. Information on this problem
+- * was retrieved from:
+- *   http://mirror.linux.org.au/pub/linux.conf.au/2007/video/talks/278.pdf
+- */
++#if defined(__APPLE__) || defined(__DARWIN__)
++#define DARWIN_META_BLK_SHIFT 14                      /* 16 KiB per metadata cache block */
++#define DARWIN_META_BLK_SIZE  (1 << DARWIN_META_BLK_SHIFT)
++#define DARWIN_META_SETS      128
++#define DARWIN_META_WAYS      4                       /* 128 * 4 * 16 KiB = 8 MiB metadata cache */
++#define DARWIN_RA_BUF_SIZE    (2 * 1024 * 1024)       /* 2 MiB per DMA read-ahead window */
++#define DARWIN_RA_WINDOWS     2                       /* Ping-pong double buffer (4 MiB active + 2 MiB staging) */
++
++struct darwin_meta_slot {
++	s64 blk_idx;
++	u32 valid_len;
++	u64 stamp;
++	u8 *data;
++};
++
++struct darwin_ra_win {
++	s64 offset;
++	s64 len;
++	u64 stamp;
++	u8 *buf;
++};
++#endif
++
++struct ntfs_unix_priv {
++	int fd;
++#if defined(__APPLE__) || defined(__DARWIN__)
++	int is_raw;
++	u32 sector_size;
++	s64 dev_size;
++	s64 stream_pos;
++	pthread_mutex_t lock;
++	pthread_cond_t pf_cond;
++	pthread_cond_t pf_done_cond;
++	pthread_t pf_thread;
++	int pf_thread_started;
++	int pf_stop;
++	int pf_busy;
++	s64 pf_req_offset;
++	s64 pf_active_offset;
++	u64 write_gen;
++	u64 clock;
++	u8 *meta_arena;
++	struct darwin_meta_slot meta[DARWIN_META_SETS][DARWIN_META_WAYS];
++	struct darwin_ra_win ra_wins[DARWIN_RA_WINDOWS];
++	u8 *pf_staging;
++	u8 *sync_staging;
++#endif
++};
++
++#define DEV_PRIV(dev)	((struct ntfs_unix_priv *)((dev)->d_private))
++#define DEV_FD(dev)	(DEV_PRIV(dev)->fd)
++
+ static int ntfs_fsync(int fildes)
+ {
+ 	int ret = -1;
+ #if defined(__APPLE__) || defined(__DARWIN__)
+ # ifndef F_FULLFSYNC
+-#  error "Mac OS X: F_FULLFSYNC is not defined. Either you didn't include fcntl.h or you're using an older, unsupported version of Mac OS X (pre-10.3)."
++#  error "Mac OS X: F_FULLFSYNC is not defined."
+ # endif
+-	/* 
+-	 * Apple has disabled fsync() for internal disk drives in OS X.
+-	 * To force a synchronization of disk contents, we use a Mac OS X
+-	 * specific fcntl, F_FULLFSYNC. 
+-	 */
+ 	ret = fcntl(fildes, F_FULLFSYNC, NULL);
+ 	if (ret) {
+-		/* 
+-		 * If we are not on a file system that supports this,
+-		 * then fall back to a plain fsync. 
+-		 */
+ 		ret = fsync(fildes);
+ 	}
+ #else
+@@ -105,84 +134,536 @@ static int ntfs_fsync(int fildes)
+ 	return ret;
+ }
+ 
+-/**
+- * ntfs_device_unix_io_open - Open a device and lock it exclusively
+- * @dev:
+- * @flags:
+- *
+- * Description...
+- *
+- * Returns:
+- */
++#if defined(__APPLE__) || defined(__DARWIN__)
++static int darwin_find_ra_win_locked(struct ntfs_unix_priv *priv, s64 offset)
++{
++	int i;
++	for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
++		if (priv->ra_wins[i].len > 0 &&
++		    offset >= priv->ra_wins[i].offset &&
++		    offset < (priv->ra_wins[i].offset + priv->ra_wins[i].len)) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static int darwin_choose_ra_victim_locked(struct ntfs_unix_priv *priv)
++{
++	int i, victim = 0;
++	u64 min_stamp = UINT64_MAX;
++	for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
++		if (priv->ra_wins[i].len == 0)
++			return i;
++		if (priv->ra_wins[i].stamp < min_stamp) {
++			min_stamp = priv->ra_wins[i].stamp;
++			victim = i;
++		}
++	}
++	return victim;
++}
++
++static void darwin_schedule_prefetch_locked(struct ntfs_unix_priv *priv, s64 next_off)
++{
++	int i;
++	if (!priv->pf_thread_started || next_off < 0)
++		return;
++	if (priv->dev_size > 0 && next_off >= priv->dev_size)
++		return;
++	for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
++		if (priv->ra_wins[i].len > 0 && priv->ra_wins[i].offset == next_off)
++			return;
++	}
++	if (priv->pf_busy && priv->pf_active_offset == next_off)
++		return;
++	priv->pf_req_offset = next_off;
++	pthread_cond_signal(&priv->pf_cond);
++}
++
++static void *darwin_prefetch_worker(void *arg)
++{
++	struct ntfs_unix_priv *priv = (struct ntfs_unix_priv *)arg;
++
++	pthread_mutex_lock(&priv->lock);
++	while (!priv->pf_stop) {
++		s64 req_off;
++		s64 want;
++		u64 gen;
++		ssize_t r;
++
++		if (priv->pf_req_offset < 0) {
++			pthread_cond_wait(&priv->pf_cond, &priv->lock);
++			continue;
++		}
++
++		req_off = priv->pf_req_offset;
++		priv->pf_req_offset = -1;
++
++		if (darwin_find_ra_win_locked(priv, req_off) >= 0)
++			continue;
++
++		want = DARWIN_RA_BUF_SIZE;
++		if (priv->dev_size > 0) {
++			if (req_off >= priv->dev_size)
++				continue;
++			if (req_off + want > priv->dev_size)
++				want = priv->dev_size - req_off;
++		}
++		if (want <= 0)
++			continue;
++
++		priv->pf_busy = 1;
++		priv->pf_active_offset = req_off;
++		gen = priv->write_gen;
++		pthread_mutex_unlock(&priv->lock);
++
++		/* Perform 2 MiB raw USB DMA read in parallel without holding lock! */
++		r = pread(priv->fd, priv->pf_staging, (size_t)want, req_off);
++
++		pthread_mutex_lock(&priv->lock);
++		if (r > 0 && !priv->pf_stop && priv->write_gen == gen) {
++			int v = darwin_choose_ra_victim_locked(priv);
++			u8 *tmp = priv->ra_wins[v].buf;
++			priv->ra_wins[v].buf = priv->pf_staging;
++			priv->pf_staging = tmp;
++			priv->ra_wins[v].offset = req_off;
++			priv->ra_wins[v].len = (s64)r;
++			priv->ra_wins[v].stamp = ++priv->clock;
++		}
++		priv->pf_busy = 0;
++		priv->pf_active_offset = -1;
++		pthread_cond_broadcast(&priv->pf_done_cond);
++	}
++	pthread_mutex_unlock(&priv->lock);
++	return NULL;
++}
++
++static void darwin_cache_invalidate_range(struct ntfs_unix_priv *priv, s64 offset, s64 count)
++{
++	s64 start_blk, end_blk, b;
++	int i, s, w;
++
++	if (count <= 0)
++		return;
++
++	for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
++		if (priv->ra_wins[i].len > 0 &&
++		    offset < (priv->ra_wins[i].offset + priv->ra_wins[i].len) &&
++		    (offset + count) > priv->ra_wins[i].offset) {
++			priv->ra_wins[i].len = 0;
++		}
++	}
++
++	start_blk = offset >> DARWIN_META_BLK_SHIFT;
++	end_blk = (offset + count - 1) >> DARWIN_META_BLK_SHIFT;
++
++	if ((end_blk - start_blk) >= DARWIN_META_SETS) {
++		for (s = 0; s < DARWIN_META_SETS; s++)
++			for (w = 0; w < DARWIN_META_WAYS; w++)
++				priv->meta[s][w].blk_idx = -1;
++		return;
++	}
++
++	for (b = start_blk; b <= end_blk; b++) {
++		s = (int)(b & (DARWIN_META_SETS - 1));
++		for (w = 0; w < DARWIN_META_WAYS; w++) {
++			if (priv->meta[s][w].blk_idx == b)
++				priv->meta[s][w].blk_idx = -1;
++		}
++	}
++}
++
++static s64 darwin_raw_pread_locked(struct ntfs_unix_priv *priv, void *buf, s64 count, s64 offset)
++{
++	s64 done = 0;
++	int hit;
++
++	if (count <= 0)
++		return 0;
++	if (offset < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	if (priv->dev_size > 0) {
++		if (offset >= priv->dev_size)
++			return 0;
++		if (offset + count > priv->dev_size)
++			count = priv->dev_size - offset;
++	}
++
++	/* 1. Fast hit completely inside an active 2 MiB ping-pong read-ahead window */
++	hit = darwin_find_ra_win_locked(priv, offset);
++	if (hit >= 0 && (offset + count) <= (priv->ra_wins[hit].offset + priv->ra_wins[hit].len)) {
++		priv->ra_wins[hit].stamp = ++priv->clock;
++		memcpy(buf, priv->ra_wins[hit].buf + (offset - priv->ra_wins[hit].offset), (size_t)count);
++		darwin_schedule_prefetch_locked(priv, priv->ra_wins[hit].offset + DARWIN_RA_BUF_SIZE);
++		return count;
++	}
++
++	/* 2. Small / metadata read contained within a single 16 KiB cache block */
++	if (priv->meta_arena &&
++	    count <= DARWIN_META_BLK_SIZE &&
++	    (offset >> DARWIN_META_BLK_SHIFT) == ((offset + count - 1) >> DARWIN_META_BLK_SHIFT)) {
++		s64 blk_idx = offset >> DARWIN_META_BLK_SHIFT;
++		s64 blk_off = blk_idx << DARWIN_META_BLK_SHIFT;
++		s64 inner = offset - blk_off;
++		int set = (int)(blk_idx & (DARWIN_META_SETS - 1));
++		int w, victim_w = 0;
++		u64 min_stamp = UINT64_MAX;
++		struct darwin_meta_slot *victim;
++		s64 to_read, avail;
++		ssize_t r;
++
++		for (w = 0; w < DARWIN_META_WAYS; w++) {
++			struct darwin_meta_slot *slot = &priv->meta[set][w];
++			if (slot->blk_idx == blk_idx) {
++				if (inner + count <= (s64)slot->valid_len) {
++					slot->stamp = ++priv->clock;
++					memcpy(buf, slot->data + inner, (size_t)count);
++					return count;
++				}
++				victim_w = w;
++				min_stamp = 0;
++				break;
++			}
++			if (slot->blk_idx == -1) {
++				victim_w = w;
++				min_stamp = 0;
++			} else if (slot->stamp < min_stamp) {
++				min_stamp = slot->stamp;
++				victim_w = w;
++			}
++		}
++
++		victim = &priv->meta[set][victim_w];
++		to_read = DARWIN_META_BLK_SIZE;
++		if (priv->dev_size > 0 && blk_off + to_read > priv->dev_size)
++			to_read = priv->dev_size - blk_off;
++
++		r = pread(priv->fd, victim->data, (size_t)to_read, blk_off);
++		if (r <= 0)
++			return r;
++
++		victim->blk_idx = blk_idx;
++		victim->valid_len = (u32)r;
++		victim->stamp = ++priv->clock;
++
++		if (inner >= (s64)r)
++			return 0;
++		avail = (inner + count <= (s64)r) ? count : ((s64)r - inner);
++		memcpy(buf, victim->data + inner, (size_t)avail);
++		return avail;
++	}
++
++	/* 3. Large / sequential data read via ping-pong 2 MiB DMA windows + async prefetch */
++	while (done < count) {
++		s64 cur_off = offset + done;
++		s64 rem = count - done;
++		int widx = darwin_find_ra_win_locked(priv, cur_off);
++
++		if (widx >= 0) {
++			struct darwin_ra_win *win = &priv->ra_wins[widx];
++			s64 avail = (win->offset + win->len) - cur_off;
++			s64 take = rem < avail ? rem : avail;
++			win->stamp = ++priv->clock;
++			memcpy((u8 *)buf + done, win->buf + (cur_off - win->offset), (size_t)take);
++			done += take;
++			darwin_schedule_prefetch_locked(priv, win->offset + DARWIN_RA_BUF_SIZE);
++			continue;
++		}
++
++		{
++			s64 align = (priv->sector_size > 4096) ? (s64)priv->sector_size : 4096;
++			s64 a_off = cur_off & ~(align - 1);
++
++			/* If the background prefetcher is ALREADY reading this exact 2 MiB window,
++			 * wait for it to finish instead of issuing a redundant USB transfer! */
++			if (priv->pf_busy &&
++			    cur_off >= priv->pf_active_offset &&
++			    cur_off < (priv->pf_active_offset + DARWIN_RA_BUF_SIZE)) {
++				while (priv->pf_busy &&
++				       cur_off >= priv->pf_active_offset &&
++				       cur_off < (priv->pf_active_offset + DARWIN_RA_BUF_SIZE)) {
++					pthread_cond_wait(&priv->pf_done_cond, &priv->lock);
++				}
++				if (darwin_find_ra_win_locked(priv, cur_off) >= 0)
++					continue;
++			}
++
++			{
++				s64 ra_want = DARWIN_RA_BUF_SIZE;
++				s64 inner, take;
++				ssize_t r;
++				int v;
++				u8 *tmp;
++
++				if (priv->dev_size > 0 && a_off + ra_want > priv->dev_size)
++					ra_want = priv->dev_size - a_off;
++				if (ra_want <= 0)
++					break;
++
++				r = pread(priv->fd, priv->sync_staging, (size_t)ra_want, a_off);
++				if (r <= 0)
++					return (done > 0) ? done : r;
++
++				v = darwin_choose_ra_victim_locked(priv);
++				tmp = priv->ra_wins[v].buf;
++				priv->ra_wins[v].buf = priv->sync_staging;
++				priv->sync_staging = tmp;
++				priv->ra_wins[v].offset = a_off;
++				priv->ra_wins[v].len = (s64)r;
++				priv->ra_wins[v].stamp = ++priv->clock;
++
++				/* Immediately trigger async prefetch of the NEXT 2 MiB window! */
++				darwin_schedule_prefetch_locked(priv, a_off + DARWIN_RA_BUF_SIZE);
++
++				inner = cur_off - a_off;
++				if (inner >= (s64)r)
++					break;
++				take = (inner + rem <= (s64)r) ? rem : ((s64)r - inner);
++				memcpy((u8 *)buf + done, priv->ra_wins[v].buf + inner, (size_t)take);
++				done += take;
++			}
++		}
++	}
++
++	return done;
++}
++
++static s64 darwin_raw_pwrite_locked(struct ntfs_unix_priv *priv, const void *buf, s64 count, s64 offset)
++{
++	s64 sec = (s64)priv->sector_size;
++	s64 mask = sec - 1;
++
++	if (count <= 0)
++		return 0;
++	if (offset < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++
++	/* Cancel pending prefetch and drain any in-flight prefetch before mutating disk */
++	priv->pf_req_offset = -1;
++	priv->write_gen++;
++	while (priv->pf_busy) {
++		pthread_cond_wait(&priv->pf_done_cond, &priv->lock);
++	}
++
++	darwin_cache_invalidate_range(priv, offset, count);
++
++	if (((offset & mask) == 0) && ((count & mask) == 0)) {
++		return pwrite(priv->fd, buf, (size_t)count, offset);
++	}
++
++	{
++		s64 a_off = offset & ~mask;
++		s64 a_end = (offset + count + mask) & ~mask;
++		s64 a_len = a_end - a_off;
++		int head_unaligned = ((offset & mask) != 0);
++		int tail_unaligned = (((offset + count) & mask) != 0);
++		u8 *bounce = NULL;
++		ssize_t w;
++
++		if (posix_memalign((void **)&bounce, 4096, (size_t)a_len) != 0 || !bounce) {
++			errno = ENOMEM;
++			return -1;
++		}
++
++		if (head_unaligned || (a_len == sec && tail_unaligned)) {
++			if (pread(priv->fd, bounce, (size_t)sec, a_off) != sec) {
++				free(bounce);
++				return -1;
++			}
++		}
++		if (tail_unaligned && (a_end - sec) > a_off) {
++			if (pread(priv->fd, bounce + (a_len - sec), (size_t)sec, a_end - sec) != sec) {
++				free(bounce);
++				return -1;
++			}
++		}
++
++		memcpy(bounce + (offset - a_off), buf, (size_t)count);
++		w = pwrite(priv->fd, bounce, (size_t)a_len, a_off);
++		free(bounce);
++
++		if (w < 0)
++			return -1;
++		return (w == a_len) ? count : -1;
++	}
++}
++#endif /* __APPLE__ || __DARWIN__ */
++
+ static int ntfs_device_unix_io_open(struct ntfs_device *dev, int flags)
+ {
+ 	struct flock flk;
+ 	struct stat sbuf;
++	struct ntfs_unix_priv *priv;
++	const char *open_path = dev->d_name;
++#if defined(__APPLE__) || defined(__DARWIN__)
++	char raw_path[256];
++	int use_raw = 0;
++#endif
+ 	int err;
+ 
+ 	if (NDevOpen(dev)) {
+ 		errno = EBUSY;
+ 		return -1;
+ 	}
+-	if (stat(dev->d_name, &sbuf)) {
+-		ntfs_log_perror("Failed to access '%s'", dev->d_name);
+-		return -1;
++
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (strncmp(dev->d_name, "/dev/disk", 9) == 0 && strlen(dev->d_name) < 240) {
++		snprintf(raw_path, sizeof(raw_path), "/dev/rdisk%s", dev->d_name + 9);
++		if (stat(raw_path, &sbuf) == 0 && S_ISCHR(sbuf.st_mode)) {
++			open_path = raw_path;
++			use_raw = 1;
++		}
++	}
++	if (!use_raw)
++#endif
++	{
++		if (stat(dev->d_name, &sbuf)) {
++			ntfs_log_perror("Failed to access '%s'", dev->d_name);
++			return -1;
++		}
+ 	}
+-	if (S_ISBLK(sbuf.st_mode))
++
++	if (S_ISBLK(sbuf.st_mode) || S_ISCHR(sbuf.st_mode))
+ 		NDevSetBlock(dev);
+-	
+-	dev->d_private = ntfs_malloc(sizeof(int));
+-	if (!dev->d_private)
++
++	priv = ntfs_calloc(sizeof(struct ntfs_unix_priv));
++	if (!priv)
+ 		return -1;
+-	/*
+-	 * Open file for exclusive access if mounting r/w.
+-	 * Fuseblk takes care about block devices.
+-	 */ 
++	priv->fd = -1;
++	dev->d_private = priv;
++
+ 	if (!NDevBlock(dev) && (flags & O_RDWR) == O_RDWR)
+ 		flags |= O_EXCL;
+-	*(int*)dev->d_private = open(dev->d_name, flags);
+-	if (*(int*)dev->d_private == -1) {
++
++	priv->fd = open(open_path, flags);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (priv->fd == -1 && use_raw) {
++		use_raw = 0;
++		open_path = dev->d_name;
++		priv->fd = open(open_path, flags);
++	}
++#endif
++	if (priv->fd == -1) {
+ 		err = errno;
+-			/* if permission error and rw, retry read-only */
+ 		if ((err == EACCES) && ((flags & O_RDWR) == O_RDWR))
+ 			err = EROFS;
+ 		goto err_out;
+ 	}
++
+ #ifdef HAVE_LINUX_FS_H
+-		/* Check whether the device was forced read-only */
+ 	if (NDevBlock(dev) && ((flags & O_RDWR) == O_RDWR)) {
+-		int r;
+-		int state;
+-
++		int r, state;
+ 		r = ioctl(DEV_FD(dev), BLKROGET, &state);
+ 		if (!r && state) {
+ 			err = EROFS;
+ 			if (close(DEV_FD(dev)))
+ 				err = errno;
+ 			goto err_out;
+-   		}
++		}
+ 	}
+ #endif
+-	
++
+ 	if ((flags & O_RDWR) != O_RDWR)
+ 		NDevSetReadOnly(dev);
+-	
++
+ 	memset(&flk, 0, sizeof(flk));
+-	if (NDevReadOnly(dev))
+-		flk.l_type = F_RDLCK;
+-	else
+-		flk.l_type = F_WRLCK;
++	flk.l_type = NDevReadOnly(dev) ? F_RDLCK : F_WRLCK;
+ 	flk.l_whence = SEEK_SET;
+ 	flk.l_start = flk.l_len = 0LL;
+ 	if (fcntl(DEV_FD(dev), F_SETLK, &flk)) {
+-		err = errno;
+-		ntfs_log_perror("Failed to %s lock '%s'", NDevReadOnly(dev) ? 
+-				"read" : "write", dev->d_name);
+-		if (close(DEV_FD(dev)))
+-			ntfs_log_perror("Failed to close '%s'", dev->d_name);
+-		goto err_out;
++#if defined(__APPLE__) || defined(__DARWIN__)
++		if (!use_raw)
++#endif
++		{
++			err = errno;
++			ntfs_log_perror("Failed to %s lock '%s'", NDevReadOnly(dev) ?
++					"read" : "write", dev->d_name);
++			if (close(DEV_FD(dev)))
++				ntfs_log_perror("Failed to close '%s'", dev->d_name);
++			goto err_out;
++		}
++	}
++
++#if defined(__APPLE__) || defined(__DARWIN__)
++	pthread_mutex_init(&priv->lock, NULL);
++	pthread_cond_init(&priv->pf_cond, NULL);
++	pthread_cond_init(&priv->pf_done_cond, NULL);
++	priv->is_raw = use_raw;
++	priv->sector_size = 512;
++	priv->dev_size = 0;
++	priv->stream_pos = 0;
++	priv->pf_req_offset = -1;
++	priv->pf_active_offset = -1;
++
++	if (use_raw) {
++		uint32_t bsz = 0;
++		uint64_t bcnt = 0;
++		int i, s, w, alloc_ok = 1;
++
++		if (ioctl(priv->fd, DKIOCGETBLOCKSIZE, &bsz) == 0 && bsz >= 512)
++			priv->sector_size = bsz;
++		if (ioctl(priv->fd, DKIOCGETBLOCKCOUNT, &bcnt) == 0 && bcnt > 0)
++			priv->dev_size = (s64)bcnt * (s64)priv->sector_size;
++
++		for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
++			if (posix_memalign((void **)&priv->ra_wins[i].buf, 4096, DARWIN_RA_BUF_SIZE) != 0)
++				alloc_ok = 0;
++		}
++		if (posix_memalign((void **)&priv->pf_staging, 4096, DARWIN_RA_BUF_SIZE) != 0)
++			alloc_ok = 0;
++		if (posix_memalign((void **)&priv->sync_staging, 4096, DARWIN_RA_BUF_SIZE) != 0)
++			alloc_ok = 0;
++
++		if (posix_memalign((void **)&priv->meta_arena, 4096,
++				   (size_t)DARWIN_META_SETS * DARWIN_META_WAYS * DARWIN_META_BLK_SIZE) == 0 &&
++		    priv->meta_arena) {
++			u8 *p = priv->meta_arena;
++			for (s = 0; s < DARWIN_META_SETS; s++) {
++				for (w = 0; w < DARWIN_META_WAYS; w++) {
++					priv->meta[s][w].blk_idx = -1;
++					priv->meta[s][w].valid_len = 0;
++					priv->meta[s][w].stamp = 0;
++					priv->meta[s][w].data = p;
++					p += DARWIN_META_BLK_SIZE;
++				}
++			}
++		} else {
++			priv->meta_arena = NULL;
++		}
++
++		if (alloc_ok) {
++			if (pthread_create(&priv->pf_thread, NULL, darwin_prefetch_worker, priv) == 0) {
++				priv->pf_thread_started = 1;
++			}
++		} else {
++			for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
++				free(priv->ra_wins[i].buf);
++				priv->ra_wins[i].buf = NULL;
++			}
++			free(priv->pf_staging);
++			priv->pf_staging = NULL;
++			free(priv->sync_staging);
++			priv->sync_staging = NULL;
++			free(priv->meta_arena);
++			priv->meta_arena = NULL;
++			close(priv->fd);
++			priv->is_raw = 0;
++			priv->fd = open(dev->d_name, flags);
++			if (priv->fd == -1) {
++				err = errno;
++				pthread_cond_destroy(&priv->pf_done_cond);
++				pthread_cond_destroy(&priv->pf_cond);
++				pthread_mutex_destroy(&priv->lock);
++				goto err_out;
++			}
++		}
+ 	}
+-	
++#endif
++
+ 	NDevSetOpen(dev);
+ 	return 0;
+ err_out:
+@@ -192,149 +673,192 @@ err_out:
+ 	return -1;
+ }
+ 
+-/**
+- * ntfs_device_unix_io_close - Close the device, releasing the lock
+- * @dev:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+ static int ntfs_device_unix_io_close(struct ntfs_device *dev)
+ {
+ 	struct flock flk;
++	struct ntfs_unix_priv *priv;
++#if defined(__APPLE__) || defined(__DARWIN__)
++	int i;
++#endif
+ 
+ 	if (!NDevOpen(dev)) {
+ 		errno = EBADF;
+ 		ntfs_log_perror("Device %s is not open", dev->d_name);
+ 		return -1;
+ 	}
++	priv = DEV_PRIV(dev);
++
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (priv->pf_thread_started) {
++		pthread_mutex_lock(&priv->lock);
++		priv->pf_stop = 1;
++		priv->pf_req_offset = -1;
++		pthread_cond_signal(&priv->pf_cond);
++		pthread_mutex_unlock(&priv->lock);
++		pthread_join(priv->pf_thread, NULL);
++		priv->pf_thread_started = 0;
++	}
++#endif
++
+ 	if (NDevDirty(dev))
+ 		if (ntfs_fsync(DEV_FD(dev))) {
+ 			ntfs_log_perror("Failed to fsync device %s", dev->d_name);
+ 			return -1;
+ 		}
+ 
+-	memset(&flk, 0, sizeof(flk));
+-	flk.l_type = F_UNLCK;
+-	flk.l_whence = SEEK_SET;
+-	flk.l_start = flk.l_len = 0LL;
+-	if (fcntl(DEV_FD(dev), F_SETLK, &flk))
+-		ntfs_log_perror("Could not unlock %s", dev->d_name);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (!priv->is_raw)
++#endif
++	{
++		memset(&flk, 0, sizeof(flk));
++		flk.l_type = F_UNLCK;
++		flk.l_whence = SEEK_SET;
++		flk.l_start = flk.l_len = 0LL;
++		if (fcntl(DEV_FD(dev), F_SETLK, &flk))
++			ntfs_log_perror("Could not unlock %s", dev->d_name);
++	}
+ 	if (close(DEV_FD(dev))) {
+ 		ntfs_log_perror("Failed to close device %s", dev->d_name);
+ 		return -1;
+ 	}
+ 	NDevClearOpen(dev);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	pthread_cond_destroy(&priv->pf_done_cond);
++	pthread_cond_destroy(&priv->pf_cond);
++	pthread_mutex_destroy(&priv->lock);
++	for (i = 0; i < DARWIN_RA_WINDOWS; i++)
++		free(priv->ra_wins[i].buf);
++	free(priv->pf_staging);
++	free(priv->sync_staging);
++	free(priv->meta_arena);
++#endif
+ 	free(dev->d_private);
+ 	dev->d_private = NULL;
+ 	return 0;
+ }
+ 
+-/**
+- * ntfs_device_unix_io_seek - Seek to a place on the device
+- * @dev:
+- * @offset:
+- * @whence:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+ static s64 ntfs_device_unix_io_seek(struct ntfs_device *dev, s64 offset,
+ 		int whence)
+ {
++#if defined(__APPLE__) || defined(__DARWIN__)
++	struct ntfs_unix_priv *priv = DEV_PRIV(dev);
++	if (priv->is_raw) {
++		s64 next_pos;
++		pthread_mutex_lock(&priv->lock);
++		switch (whence) {
++		case SEEK_SET:
++			next_pos = offset;
++			break;
++		case SEEK_CUR:
++			next_pos = priv->stream_pos + offset;
++			break;
++		case SEEK_END:
++			next_pos = priv->dev_size + offset;
++			break;
++		default:
++			pthread_mutex_unlock(&priv->lock);
++			errno = EINVAL;
++			return -1;
++		}
++		if (next_pos < 0) {
++			pthread_mutex_unlock(&priv->lock);
++			errno = EINVAL;
++			return -1;
++		}
++		priv->stream_pos = next_pos;
++		pthread_mutex_unlock(&priv->lock);
++		return next_pos;
++	}
++#endif
+ 	return lseek(DEV_FD(dev), offset, whence);
+ }
+ 
+-/**
+- * ntfs_device_unix_io_read - Read from the device, from the current location
+- * @dev:
+- * @buf:
+- * @count:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+-static s64 ntfs_device_unix_io_read(struct ntfs_device *dev, void *buf,
+-		s64 count)
++static s64 ntfs_device_unix_io_pread(struct ntfs_device *dev, void *buf,
++		s64 count, s64 offset)
+ {
+-	return read(DEV_FD(dev), buf, count);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	struct ntfs_unix_priv *priv = DEV_PRIV(dev);
++	if (priv->is_raw) {
++		s64 res;
++		pthread_mutex_lock(&priv->lock);
++		res = darwin_raw_pread_locked(priv, buf, count, offset);
++		pthread_mutex_unlock(&priv->lock);
++		return res;
++	}
++#endif
++	return pread(DEV_FD(dev), buf, count, offset);
+ }
+ 
+-/**
+- * ntfs_device_unix_io_write - Write to the device, at the current location
+- * @dev:
+- * @buf:
+- * @count:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+-static s64 ntfs_device_unix_io_write(struct ntfs_device *dev, const void *buf,
+-		s64 count)
++static s64 ntfs_device_unix_io_pwrite(struct ntfs_device *dev, const void *buf,
++		s64 count, s64 offset)
+ {
+ 	if (NDevReadOnly(dev)) {
+ 		errno = EROFS;
+ 		return -1;
+ 	}
+ 	NDevSetDirty(dev);
+-	return write(DEV_FD(dev), buf, count);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	{
++		struct ntfs_unix_priv *priv = DEV_PRIV(dev);
++		if (priv->is_raw) {
++			s64 res;
++			pthread_mutex_lock(&priv->lock);
++			res = darwin_raw_pwrite_locked(priv, buf, count, offset);
++			pthread_mutex_unlock(&priv->lock);
++			return res;
++		}
++	}
++#endif
++	return pwrite(DEV_FD(dev), buf, count, offset);
+ }
+ 
+-/**
+- * ntfs_device_unix_io_pread - Perform a positioned read from the device
+- * @dev:
+- * @buf:
+- * @count:
+- * @offset:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+-static s64 ntfs_device_unix_io_pread(struct ntfs_device *dev, void *buf,
+-		s64 count, s64 offset)
++static s64 ntfs_device_unix_io_read(struct ntfs_device *dev, void *buf,
++		s64 count)
+ {
+-	return pread(DEV_FD(dev), buf, count, offset);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	struct ntfs_unix_priv *priv = DEV_PRIV(dev);
++	if (priv->is_raw) {
++		s64 res;
++		pthread_mutex_lock(&priv->lock);
++		res = darwin_raw_pread_locked(priv, buf, count, priv->stream_pos);
++		if (res > 0)
++			priv->stream_pos += res;
++		pthread_mutex_unlock(&priv->lock);
++		return res;
++	}
++#endif
++	return read(DEV_FD(dev), buf, count);
+ }
+ 
+-/**
+- * ntfs_device_unix_io_pwrite - Perform a positioned write to the device
+- * @dev:
+- * @buf:
+- * @count:
+- * @offset:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+-static s64 ntfs_device_unix_io_pwrite(struct ntfs_device *dev, const void *buf,
+-		s64 count, s64 offset)
++static s64 ntfs_device_unix_io_write(struct ntfs_device *dev, const void *buf,
++		s64 count)
+ {
+ 	if (NDevReadOnly(dev)) {
+ 		errno = EROFS;
+ 		return -1;
+ 	}
+ 	NDevSetDirty(dev);
+-	return pwrite(DEV_FD(dev), buf, count, offset);
++#if defined(__APPLE__) || defined(__DARWIN__)
++	{
++		struct ntfs_unix_priv *priv = DEV_PRIV(dev);
++		if (priv->is_raw) {
++			s64 res;
++			pthread_mutex_lock(&priv->lock);
++			res = darwin_raw_pwrite_locked(priv, buf, count, priv->stream_pos);
++			if (res > 0)
++				priv->stream_pos += res;
++			pthread_mutex_unlock(&priv->lock);
++			return res;
++		}
++	}
++#endif
++	return write(DEV_FD(dev), buf, count);
+ }
+ 
+-/**
+- * ntfs_device_unix_io_sync - Flush any buffered changes to the device
+- * @dev:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+ static int ntfs_device_unix_io_sync(struct ntfs_device *dev)
+ {
+ 	int res = 0;
+-	
++
+ 	if (!NDevReadOnly(dev)) {
+ 		res = ntfs_fsync(DEV_FD(dev));
+ 		if (res)
+@@ -345,39 +869,17 @@ static int ntfs_device_unix_io_sync(struct ntfs_device *dev)
+ 	return res;
+ }
+ 
+-/**
+- * ntfs_device_unix_io_stat - Get information about the device
+- * @dev:
+- * @buf:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+ static int ntfs_device_unix_io_stat(struct ntfs_device *dev, struct stat *buf)
+ {
+ 	return fstat(DEV_FD(dev), buf);
+ }
+ 
+-/**
+- * ntfs_device_unix_io_ioctl - Perform an ioctl on the device
+- * @dev:
+- * @request:
+- * @argp:
+- *
+- * Description...
+- *
+- * Returns:
+- */
+ static int ntfs_device_unix_io_ioctl(struct ntfs_device *dev,
+ 		unsigned long request, void *argp)
+ {
+ 	return ioctl(DEV_FD(dev), request, argp);
+ }
+ 
+-/**
+- * Device operations for working with unix style devices and files.
+- */
+ struct ntfs_device_operations ntfs_device_unix_io_ops = {
+ 	.open		= ntfs_device_unix_io_open,
+ 	.close		= ntfs_device_unix_io_close,
+diff --git a/src/ntfs-3g.c b/src/ntfs-3g.c
+index 820733e..d4ccdd1 100644
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -3141,6 +3141,17 @@ static int fix_xattr_prefix(const char *name, int namespace, ntfschar **lename)
+ 	default :
+ 		len = -1;
+ 	}
++#if defined(__APPLE__) || defined(__DARWIN__)
++	/* Map ':' in macOS xattr names (e.g. com.apple.metadata:kMDItemWhereFroms)
++	 * to Apple SFM Private Use Area U+F022 so NTFS ADS & windows_names accept it. */
++	if (len > 0 && *lename) {
++		int k;
++		for (k = 0; k < len; k++) {
++			if ((*lename)[k] == const_cpu_to_le16(':'))
++				(*lename)[k] = const_cpu_to_le16(0xf022);
++		}
++	}
++#endif
+ 	return (len);
+ }
+ 
+diff --git a/src/ntfs-3g_common.c b/src/ntfs-3g_common.c
+index 29021df..09b2b4e 100644
+--- a/src/ntfs-3g_common.c
++++ b/src/ntfs-3g_common.c
+@@ -705,10 +705,31 @@ int ntfs_fuse_listxattr_common(ntfs_inode *ni, ntfs_attr_search_ctx *actx,
+ 
+ 		if (!actx->attr->name_length)
+ 			continue;
++#if defined(__APPLE__) || defined(__DARWIN__)
++		{
++			int ulen = actx->attr->name_length;
++			ntfschar *src_u = (ntfschar *)((u8*)actx->attr +
++				le16_to_cpu(actx->attr->name_offset));
++			ntfschar *copy_u = ntfs_malloc(ulen * sizeof(ntfschar));
++			int k;
++			if (!copy_u) {
++				ret = -errno;
++				goto exit;
++			}
++			memcpy(copy_u, src_u, ulen * sizeof(ntfschar));
++			for (k = 0; k < ulen; k++) {
++				if (copy_u[k] == const_cpu_to_le16(0xf022))
++					copy_u[k] = const_cpu_to_le16(':');
++			}
++			tmp_name_len = ntfs_ucstombs(copy_u, ulen, &tmp_name, 0);
++			free(copy_u);
++		}
++#else
+ 		tmp_name_len = ntfs_ucstombs(
+ 			(ntfschar *)((u8*)actx->attr +
+ 				le16_to_cpu(actx->attr->name_offset)),
+ 			actx->attr->name_length, &tmp_name, 0);
++#endif
+ 		if (tmp_name_len < 0) {
+ 			ret = -errno;
+ 			goto exit;
