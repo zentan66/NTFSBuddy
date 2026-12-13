@@ -49,17 +49,36 @@ unmount_existing_disk() {
   local bsd="$1"
   local existing_mp="${2:-}"
 
+  # Discover any active ntfs-3g mount point for this BSD device even if caller didn't pass one
+  if [[ -z "$existing_mp" ]]; then
+    local discovered_mp
+    discovered_mp=$(/bin/ps -axo args | grep -E "ntfs-3g .*/dev/${bsd}[[:space:]]+" | grep -v grep | head -n 1 | /usr/bin/sed -E "s|.*/dev/${bsd}[[:space:]]+(/Volumes/.*)[[:space:]]+-o[[:space:]].*|\\1|" || true)
+    if [[ -n "$discovered_mp" && "$discovered_mp" == /Volumes/* ]]; then
+      existing_mp="$discovered_mp"
+    fi
+  fi
+
   # 1. If a specific FUSE-T/NFS mount point is provided and mounted, flush and unmount it first.
   if [[ -n "$existing_mp" ]] && is_mounted_at "$existing_mp"; then
     /bin/sync || true
     /sbin/umount "$existing_mp" 2>/dev/null || /usr/sbin/diskutil unmount "$existing_mp" 2>/dev/null || true
-    # Wait up to 6 seconds for ntfs-3g / go-nfsv4 to flush metadata and exit cleanly
-    for _ in $(seq 1 30); do
+    # Wait up to 4 seconds for ntfs-3g / go-nfsv4 to flush metadata and exit cleanly
+    for _ in $(seq 1 20); do
       if ! is_mounted_at "$existing_mp"; then
         break
       fi
       sleep 0.2
     done
+    # If mount is still stuck (e.g., stale loopback NFS after sleep/wake), force-unmount it cleanly
+    if is_mounted_at "$existing_mp"; then
+      /sbin/umount -f "$existing_mp" 2>/dev/null || /usr/sbin/diskutil unmount force "$existing_mp" 2>/dev/null || true
+      for _ in $(seq 1 15); do
+        if ! is_mounted_at "$existing_mp"; then
+          break
+        fi
+        sleep 0.2
+      done
+    fi
     if is_mounted_at "$existing_mp"; then
       die 4 "无法卸载挂载点 ${existing_mp}，可能有应用正在读写此磁盘。"
     fi
@@ -79,13 +98,26 @@ unmount_existing_disk() {
     fi
   fi
 
-  # 3. Wait briefly if an ntfs-3g process is still shutting down on this device.
-  for _ in $(seq 1 25); do
+  # 3. Ensure no orphaned/hung ntfs-3g or go-nfsv4 processes remain for this device or mount point.
+  for _ in $(seq 1 15); do
     if ! /usr/bin/pgrep -f "ntfs-3g .*/dev/${bsd}([[:space:]]|$)" >/dev/null 2>&1; then
       break
     fi
     sleep 0.2
   done
+
+  if /usr/bin/pgrep -f "ntfs-3g .*/dev/${bsd}([[:space:]]|$)" >/dev/null 2>&1; then
+    /usr/bin/pkill -TERM -f "ntfs-3g .*/dev/${bsd}([[:space:]]|$)" 2>/dev/null || true
+    if [[ -n "$existing_mp" ]]; then
+      /usr/bin/pkill -TERM -f "go-nfsv4 .* ${existing_mp}$" 2>/dev/null || true
+    fi
+    sleep 1
+    /usr/bin/pkill -KILL -f "ntfs-3g .*/dev/${bsd}([[:space:]]|$)" 2>/dev/null || true
+    if [[ -n "$existing_mp" ]]; then
+      /usr/bin/pkill -KILL -f "go-nfsv4 .* ${existing_mp}$" 2>/dev/null || true
+    fi
+    sleep 0.3
+  fi
 }
 
 cmd="${1:-}"

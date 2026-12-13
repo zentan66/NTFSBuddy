@@ -1,5 +1,5 @@
 diff --git a/libntfs-3g/unix_io.c b/libntfs-3g/unix_io.c
-index 5495a6a..b8fdfcf 100644
+index 5495a6a..54fba5d 100644
 --- a/libntfs-3g/unix_io.c
 +++ b/libntfs-3g/unix_io.c
 @@ -7,16 +7,6 @@
@@ -40,7 +40,7 @@ index 5495a6a..b8fdfcf 100644
  #include "types.h"
  #include "mst.h"
  #include "debug.h"
-@@ -64,39 +61,71 @@
+@@ -64,39 +61,73 @@
  #include "logging.h"
  #include "misc.h"
  
@@ -93,7 +93,9 @@ index 5495a6a..b8fdfcf 100644
 +	pthread_cond_t pf_cond;
 +	pthread_cond_t pf_done_cond;
 +	pthread_t pf_thread;
++	int pf_ready;
 +	int pf_thread_started;
++	pid_t pf_owner_pid;
 +	int pf_stop;
 +	int pf_busy;
 +	s64 pf_req_offset;
@@ -133,7 +135,7 @@ index 5495a6a..b8fdfcf 100644
  		ret = fsync(fildes);
  	}
  #else
-@@ -105,84 +134,536 @@ static int ntfs_fsync(int fildes)
+@@ -105,84 +136,557 @@ static int ntfs_fsync(int fildes)
  	return ret;
  }
  
@@ -175,13 +177,33 @@ index 5495a6a..b8fdfcf 100644
 +	return victim;
 +}
 +
++static void *darwin_prefetch_worker(void *arg);
++
 +static void darwin_schedule_prefetch_locked(struct ntfs_unix_priv *priv, s64 next_off)
 +{
 +	int i;
-+	if (!priv->pf_thread_started || next_off < 0)
++	pid_t cur_pid;
++	if (!priv->pf_ready || next_off < 0)
 +		return;
 +	if (priv->dev_size > 0 && next_off >= priv->dev_size)
 +		return;
++
++	/* Lazily start background prefetch thread in the current (post-fork) process,
++	 * because ntfs-3g calls daemon() / fork() AFTER ntfs_device_unix_io_open(). */
++	cur_pid = getpid();
++	if (!priv->pf_thread_started || priv->pf_owner_pid != cur_pid) {
++		priv->pf_stop = 0;
++		priv->pf_busy = 0;
++		priv->pf_active_offset = -1;
++		priv->pf_req_offset = -1;
++		if (pthread_create(&priv->pf_thread, NULL, darwin_prefetch_worker, priv) == 0) {
++			priv->pf_thread_started = 1;
++			priv->pf_owner_pid = cur_pid;
++		} else {
++			return;
++		}
++	}
++
 +	for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
 +		if (priv->ra_wins[i].len > 0 && priv->ra_wins[i].offset == next_off)
 +			return;
@@ -532,7 +554,8 @@ index 5495a6a..b8fdfcf 100644
 +			open_path = raw_path;
 +			use_raw = 1;
 +		}
-+	}
+ 	}
+-	if (S_ISBLK(sbuf.st_mode))
 +	if (!use_raw)
 +#endif
 +	{
@@ -540,8 +563,7 @@ index 5495a6a..b8fdfcf 100644
 +			ntfs_log_perror("Failed to access '%s'", dev->d_name);
 +			return -1;
 +		}
- 	}
--	if (S_ISBLK(sbuf.st_mode))
++	}
 +
 +	if (S_ISBLK(sbuf.st_mode) || S_ISCHR(sbuf.st_mode))
  		NDevSetBlock(dev);
@@ -629,7 +651,8 @@ index 5495a6a..b8fdfcf 100644
 +				ntfs_log_perror("Failed to close '%s'", dev->d_name);
 +			goto err_out;
 +		}
-+	}
+ 	}
+-	
 +
 +#if defined(__APPLE__) || defined(__DARWIN__)
 +	pthread_mutex_init(&priv->lock, NULL);
@@ -679,9 +702,10 @@ index 5495a6a..b8fdfcf 100644
 +		}
 +
 +		if (alloc_ok) {
-+			if (pthread_create(&priv->pf_thread, NULL, darwin_prefetch_worker, priv) == 0) {
-+				priv->pf_thread_started = 1;
-+			}
++			/* Do NOT call pthread_create() here: ntfs-3g calls daemon()/fork()
++			 * after ntfs_open(), which would drop pre-fork threads in the child.
++			 * The prefetch thread is created lazily on first post-fork read. */
++			priv->pf_ready = 1;
 +		} else {
 +			for (i = 0; i < DARWIN_RA_WINDOWS; i++) {
 +				free(priv->ra_wins[i].buf);
@@ -704,14 +728,13 @@ index 5495a6a..b8fdfcf 100644
 +				goto err_out;
 +			}
 +		}
- 	}
--	
++	}
 +#endif
 +
  	NDevSetOpen(dev);
  	return 0;
  err_out:
-@@ -192,149 +673,192 @@ err_out:
+@@ -192,149 +696,192 @@ err_out:
  	return -1;
  }
  
@@ -739,7 +762,7 @@ index 5495a6a..b8fdfcf 100644
 +	priv = DEV_PRIV(dev);
 +
 +#if defined(__APPLE__) || defined(__DARWIN__)
-+	if (priv->pf_thread_started) {
++	if (priv->pf_thread_started && priv->pf_owner_pid == getpid()) {
 +		pthread_mutex_lock(&priv->lock);
 +		priv->pf_stop = 1;
 +		priv->pf_req_offset = -1;
@@ -991,7 +1014,7 @@ index 5495a6a..b8fdfcf 100644
  	if (!NDevReadOnly(dev)) {
  		res = ntfs_fsync(DEV_FD(dev));
  		if (res)
-@@ -345,39 +869,17 @@ static int ntfs_device_unix_io_sync(struct ntfs_device *dev)
+@@ -345,39 +892,17 @@ static int ntfs_device_unix_io_sync(struct ntfs_device *dev)
  	return res;
  }
  

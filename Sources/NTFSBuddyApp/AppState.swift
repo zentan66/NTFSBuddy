@@ -49,6 +49,7 @@ final class AppState: ObservableObject {
     private let notificationHelper = NotificationHelper()
 
     private var diskMonitor: DiskArbitrationMonitor?
+    private var wakeObserver: NSObjectProtocol?
     private var debounceTask: Task<Void, Never>?
     private var attemptedAutoMountIDs: Set<String> = []
     private var knownHealthByID: [String: VolumeHealth] = [:]
@@ -107,6 +108,17 @@ final class AppState: ObservableObject {
         }
         monitor.start()
         diskMonitor = monitor
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await self?.refresh(triggerAutoMount: false)
+            }
+        }
     }
 
     private func handleDiskEvent(_ event: DiskArbitrationEvent) {
