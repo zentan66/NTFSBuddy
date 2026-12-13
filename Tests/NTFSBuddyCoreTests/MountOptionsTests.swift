@@ -4,27 +4,39 @@ import Testing
 
 @Suite("MountOptions and Security Validation")
 struct MountOptionsTests {
-    @Test("Builds safe default FUSE-T + ntfs-3g mount options")
-    func defaultMountOptions() {
-        let opts = MountOptions.default.buildNtfs3gOptions(
+    @Test("Builds safe FSKit native mount options without loopback NFS flags")
+    func fskitMountOptions() {
+        let fskitOpts = MountOptions(backend: .fskit).buildNtfs3gOptions(
             volumeName: "资料盘,测试/1",
             uid: 501,
             gid: 20
         )
 
-        #expect(opts.contains("uid=501"))
-        #expect(opts.contains("gid=20"))
+        #expect(fskitOpts.contains("uid=501"))
+        #expect(fskitOpts.contains("gid=20"))
+        #expect(fskitOpts.contains("backend=fskit"))
+        #expect(!fskitOpts.contains("location="))
+        #expect(!fskitOpts.contains("rwsize="))
+        #expect(fskitOpts.contains("nfc"))
+        #expect(fskitOpts.contains("streams_interface=openxattr"))
+        #expect(fskitOpts.contains("noappledouble"))
+        #expect(fskitOpts.contains("namedattr"))
+        #expect(fskitOpts.contains("windows_names"))
+        #expect(fskitOpts.contains("noatime"))
+        #expect(fskitOpts.contains("volname=资料盘 测试 1"))
+        #expect(!fskitOpts.contains(",ro"))
+    }
+
+    @Test("Builds NFS loopback mount options with 1MiB rwsize and 127.0.0.1 location")
+    func nfsMountOptions() {
+        let opts = MountOptions(backend: .nfs).buildNtfs3gOptions(
+            volumeName: "Elements",
+            uid: 501,
+            gid: 20
+        )
         #expect(opts.contains("location=127.0.0.1"))
         #expect(opts.contains("backend=nfs"))
         #expect(opts.contains("rwsize=1048576"))
-        #expect(opts.contains("nfc"))
-        #expect(opts.contains("streams_interface=openxattr"))
-        #expect(opts.contains("noappledouble"))
-        #expect(opts.contains("namedattr"))
-        #expect(opts.contains("windows_names"))
-        #expect(opts.contains("noatime"))
-        #expect(opts.contains("volname=资料盘 测试 1"))
-        #expect(!opts.contains(",ro"))
     }
 
     @Test("Validates BSD names strictly against injection")

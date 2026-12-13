@@ -7,6 +7,7 @@ public struct RuntimePaths: Sendable, Equatable {
     public let goNfsv4: URL
     public let libFuseT: URL
     public let helperScript: URL
+    public let fskitApp: URL?
     public let ntfsInfo: URL?
     public let ntfsLabel: URL?
 
@@ -17,6 +18,7 @@ public struct RuntimePaths: Sendable, Equatable {
         goNfsv4: URL,
         libFuseT: URL,
         helperScript: URL,
+        fskitApp: URL? = nil,
         ntfsInfo: URL? = nil,
         ntfsLabel: URL? = nil
     ) {
@@ -26,6 +28,7 @@ public struct RuntimePaths: Sendable, Equatable {
         self.goNfsv4 = goNfsv4
         self.libFuseT = libFuseT
         self.helperScript = helperScript
+        self.fskitApp = fskitApp
         self.ntfsInfo = ntfsInfo
         self.ntfsLabel = ntfsLabel
     }
@@ -88,6 +91,7 @@ public struct RuntimeLocator: Sendable {
 
         let ntfsInfo = bin.appendingPathComponent("ntfsinfo")
         let ntfsLabel = bin.appendingPathComponent("ntfslabel")
+        let fskitApp = root.appendingPathComponent("fuse-t.app", isDirectory: true)
 
         return RuntimePaths(
             runtimeRoot: root,
@@ -96,6 +100,7 @@ public struct RuntimeLocator: Sendable {
             goNfsv4: bin.appendingPathComponent("go-nfsv4"),
             libFuseT: frameworks.appendingPathComponent("libfuse-t.dylib"),
             helperScript: bin.appendingPathComponent("ntfsbuddy-helper.sh"),
+            fskitApp: fm.fileExists(atPath: fskitApp.path) ? fskitApp : nil,
             ntfsInfo: fm.isExecutableFile(atPath: ntfsInfo.path) ? ntfsInfo : nil,
             ntfsLabel: fm.isExecutableFile(atPath: ntfsLabel.path) ? ntfsLabel : nil
         )

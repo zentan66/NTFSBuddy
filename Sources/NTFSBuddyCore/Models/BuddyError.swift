@@ -32,6 +32,7 @@ public struct OperationLogEntry: Identifiable, Hashable, Sendable, Codable {
 public enum BuddyError: LocalizedError, Sendable, Equatable {
     case invalidBSDName(String)
     case missingRuntime(String)
+    case fskitExtensionNotReady(FSKitExtensionStatus)
     case userCancelledAuthorization
     case volumeHibernated(volumeName: String)
     case volumeDirty(volumeName: String)
@@ -48,6 +49,17 @@ public enum BuddyError: LocalizedError, Sendable, Equatable {
             return "无效的磁盘设备名：\(name)"
         case .missingRuntime(let component):
             return "缺少内嵌运行组件：\(component)。请先运行构建脚本编译 ntfs-3g 与 FUSE-T 运行时。"
+        case .fskitExtensionNotReady(let status):
+            switch status {
+            case .unsupportedOS:
+                return "当前 macOS 版本不支持 FSKit 后端，请在「设置 → 挂载选项」切换为 SMB 后端。"
+            case .notInstalled:
+                return "尚未安装 FSKit 原生扩展（fuse-t.app）。请在「设置 → 环境与免密」点击一键安装后再挂载。"
+            case .installedNotEnabled:
+                return "FSKit 扩展已安装但尚未启用。请在「系统设置 → 通用 → 登录项与扩展 → 文件系统扩展」中打开 fuse-t 开关。"
+            case .ready:
+                return "FSKit 扩展状态异常，请重试。"
+            }
         case .userCancelledAuthorization:
             return "已取消管理员授权，操作未执行。"
         case .volumeHibernated(let volumeName):

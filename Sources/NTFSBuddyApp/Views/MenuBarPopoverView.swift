@@ -15,6 +15,10 @@ struct MenuBarPopoverView: View {
                 runtimeMissingStrip
             }
 
+            if appState.settings.mountOptions.backend == .fskit && appState.environmentReport.fskitStatus != .ready {
+                fskitSetupStrip
+            }
+
             if !appState.environmentReport.competingDrivers.isEmpty {
                 competingDriverStrip
             }
@@ -115,6 +119,38 @@ struct MenuBarPopoverView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(Color.red.opacity(0.1))
+    }
+
+    private var fskitSetupStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "puzzlepiece.extension.fill")
+                .foregroundStyle(.blue)
+                .font(.system(size: 12))
+            Text(
+                appState.environmentReport.fskitStatus == .notInstalled
+                    ? "当前使用 FSKit 原生模式，需先安装 fuse-t 扩展"
+                    : "请在「文件系统扩展」中开启 fuse-t 开关"
+            )
+            .font(.system(size: 11))
+            .lineLimit(2)
+            Spacer()
+            if appState.environmentReport.fskitStatus == .notInstalled {
+                Button("一键安装") {
+                    Task { await appState.installFSKitExtension() }
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
+            } else {
+                Button("去开启") {
+                    appState.openFileSystemExtensionsSettings()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.blue.opacity(0.1))
     }
 
     private var competingDriverStrip: some View {

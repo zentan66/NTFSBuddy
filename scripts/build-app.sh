@@ -54,6 +54,11 @@ for tool in ntfs-3g ntfs-3g.probe ntfsfix ntfsinfo ntfslabel go-nfsv4 ntfsbuddy-
     chmod +x "$CONTENTS/Resources/runtime/bin/$tool"
   fi
 done
+# Preserve official Apple Developer ID signature of FUSE-T's FSKit helper app untouched
+if [[ -d "$RUNTIME_DIR/fuse-t.app" ]]; then
+  rm -rf "$CONTENTS/Resources/runtime/fuse-t.app"
+  ditto "$RUNTIME_DIR/fuse-t.app" "$CONTENTS/Resources/runtime/fuse-t.app"
+fi
 
 echo "==> Ad-hoc code signing bundle from inside out..."
 codesign --force --sign - "$CONTENTS/Resources/runtime/Frameworks/libfuse-t.dylib"
@@ -66,6 +71,9 @@ codesign --force --sign - "$CONTENTS/MacOS/NTFSBuddy"
 codesign --force --sign - "$APP_BUNDLE"
 
 echo "==> Verifying signature and dynamic linkage..."
+if [[ -d "$CONTENTS/Resources/runtime/fuse-t.app" ]]; then
+  codesign --verify --deep --strict "$CONTENTS/Resources/runtime/fuse-t.app"
+fi
 codesign --verify --deep --strict --verbose=1 "$APP_BUNDLE"
 otool -L "$CONTENTS/MacOS/NTFSBuddy"
 otool -L "$CONTENTS/Resources/runtime/bin/ntfs-3g"

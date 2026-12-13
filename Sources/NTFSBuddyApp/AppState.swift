@@ -29,6 +29,7 @@ final class AppState: ObservableObject {
     @Published var busyVolumeIDs: Set<String> = []
     @Published var isRefreshing = false
     @Published var isUpdatingPasswordless = false
+    @Published var isInstallingFSKit = false
     @Published var settings: AppSettings {
         didSet {
             settingsStore.save(settings)
@@ -339,6 +340,32 @@ final class AppState: ObservableObject {
     func openFullDiskAccessSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openFileSystemExtensionsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func installFSKitExtension() async {
+        guard !isInstallingFSKit else { return }
+        isInstallingFSKit = true
+        defer { isInstallingFSKit = false }
+
+        do {
+            try await environmentChecker.installBundledFSKitApp()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            environmentReport = environmentChecker.inspect()
+            appendLog(.success, "已安装官方 FUSE-T FSKit 扩展（/Applications/fuse-t.app）", detail: "请在系统设置 → 登录项与扩展 → 文件系统扩展中开启 fuse-t")
+            showBanner(.success, "已安装 fuse-t.app！请在弹出的「文件系统扩展」中打开 fuse-t 开关")
+            openFileSystemExtensionsSettings()
+        } catch let error as BuddyError where error == .userCancelledAuthorization {
+            appendLog(.info, "用户取消了 FSKit 扩展安装授权")
+        } catch {
+            appendLog(.error, "安装 FSKit 扩展失败", detail: error.localizedDescription)
+            showBanner(.error, error.localizedDescription)
         }
     }
 

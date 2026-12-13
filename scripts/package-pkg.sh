@@ -7,7 +7,7 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$PROJECT_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/NTFSBuddy.app"
 PKG_WORK="$DIST_DIR/pkg-work"
-VERSION="1.0.0"
+VERSION="1.1.0"
 COMPONENT_PKG="$PKG_WORK/NTFSBuddy-component.pkg"
 FINAL_PKG="$DIST_DIR/NTFSBuddy-${VERSION}-arm64.pkg"
 

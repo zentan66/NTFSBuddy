@@ -70,15 +70,25 @@ struct SettingsWindowView: View {
 
     private var mountOptionsTab: some View {
         Form {
-            Section("FUSE-T 挂载协议") {
-                Picker("本地映射后端", selection: $appState.settings.mountOptions.backend) {
+            Section("FUSE-T 挂载后端") {
+                Picker("挂载方式", selection: $appState.settings.mountOptions.backend) {
                     ForEach(FuseBackend.allCases) { backend in
                         Text(backend.displayName).tag(backend)
                     }
                 }
-                Text("NTFSBuddy 已内置 FUSE-T 1.2.9 与 ntfs-3g 引擎，默认通过本地回环 127.0.0.1 挂载，无需内核扩展，也不修改 /etc/hosts。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if appState.settings.mountOptions.backend == .fskit {
+                    Text("FSKit 为苹果原生本地文件系统扩展，彻底告别 127.0.0.1 网络盘弹窗与 macOS 26 NFS 内核重启 Bug。首次使用需在「环境与免密」中安装并启用官方签名的 fuse-t.app。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if appState.settings.mountOptions.backend == .nfs {
+                    Text("⚠️ 警告：macOS 26 自带 NFS 内核驱动存在已知 Bug（FB23527406），在访达中移动文件可能触发整机重启。强烈建议改用 FSKit 或 SMB。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("SMB 模式通过本地回环映射挂载，可绕开 macOS 26 NFS 内核崩溃，适合 macOS 14–15 或暂未启用 FSKit 时使用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("兼容性与防踩坑参数") {
@@ -159,6 +169,46 @@ struct SettingsWindowView: View {
                         }
                         .padding(6)
                     }
+                }
+
+                GroupBox("FSKit 原生本地磁盘扩展（macOS 26+ 强烈推荐）") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        statusRow(
+                            title: "FSKit 扩展状态（org.fuset.fskit-srv.module）",
+                            value: appState.environmentReport.fskitStatus.displayText,
+                            ok: appState.environmentReport.fskitStatus == .ready
+                        )
+
+                        Text("使用 FUSE-T 官方 Apple Developer ID 签名的 fuse-t.app，在 macOS 26 上以原生本地磁盘形式挂载，彻底告别 127.0.0.1 网络服务器弹窗和苹果 NFS 内核重启 Bug。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
+                            if appState.environmentReport.fskitStatus == .notInstalled {
+                                Button("一键安装 fuse-t.app") {
+                                    Task { await appState.installFSKitExtension() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(appState.isInstallingFSKit || !appState.environmentReport.hasBundledFSKitApp)
+                            } else if appState.environmentReport.fskitStatus == .installedNotEnabled {
+                                Button("打开「文件系统扩展」设置") {
+                                    appState.openFileSystemExtensionsSettings()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+
+                            if appState.isInstallingFSKit {
+                                ProgressView().controlSize(.small)
+                            }
+
+                            Spacer()
+
+                            Button("刷新状态") {
+                                appState.refreshEnvironment()
+                            }
+                        }
+                    }
+                    .padding(6)
                 }
 
                 GroupBox("免密自动挂载（可选）") {

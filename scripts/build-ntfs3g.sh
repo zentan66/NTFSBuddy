@@ -104,6 +104,12 @@ cp "$STAGE_DIR/lib/libfuse-t.dylib" "$RUNTIME_DIR/Frameworks/libfuse-t.dylib"
 cp "$STAGE_DIR/bin/go-nfsv4" "$RUNTIME_DIR/bin/go-nfsv4"
 cp "$PROJECT_ROOT/Resources/ntfsbuddy-helper.sh" "$RUNTIME_DIR/bin/ntfsbuddy-helper.sh"
 
+FUSET_FSKIT_APP="$FUSET_EXPANDED/fuse-t-fskit.pkg/Payload/Applications/fuse-t.app"
+if [[ -d "$FUSET_FSKIT_APP" ]]; then
+  rm -rf "$RUNTIME_DIR/fuse-t.app"
+  ditto "$FUSET_FSKIT_APP" "$RUNTIME_DIR/fuse-t.app"
+fi
+
 for tool in ntfs-3g ntfs-3g.probe ntfsfix ntfsinfo ntfslabel mkntfs; do
   if [[ -f "$OUT_DIR/bin/$tool" ]]; then
     cp "$OUT_DIR/bin/$tool" "$RUNTIME_DIR/bin/$tool"

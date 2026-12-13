@@ -7,7 +7,7 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$PROJECT_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/NTFSBuddy.app"
 STAGE_DIR="$DIST_DIR/dmg-stage"
-VERSION="1.0.0"
+VERSION="1.1.0"
 DMG_PATH="$DIST_DIR/NTFSBuddy-${VERSION}-arm64.dmg"
 
 if [[ ! -d "$APP_BUNDLE" ]]; then

@@ -1,18 +1,28 @@
 import Foundation
 
 public enum FuseBackend: String, Codable, CaseIterable, Sendable, Identifiable {
-    case nfs
+    case fskit
     case smb
+    case nfs
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .nfs:
-            return "NFSv4（推荐，默认）"
+        case .fskit:
+            return "FSKit 原生本地磁盘（推荐，macOS 26+）"
         case .smb:
-            return "SMB（兼容备用）"
+            return "SMB 本地映射（macOS 14–15 推荐）"
+        case .nfs:
+            return "NFSv4（旧版兼容，macOS 26 移动文件有系统重启风险）"
         }
+    }
+
+    public static var recommendedDefault: FuseBackend {
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
+            return .fskit
+        }
+        return .smb
     }
 }
 
@@ -29,7 +39,7 @@ public struct MountOptions: Codable, Equatable, Sendable {
     public var rwSizeBytes: Int
 
     public static let `default` = MountOptions(
-        backend: .nfs,
+        backend: .recommendedDefault,
         enableNFC: true,
         noAppleDouble: true,
         enableNamedAttr: true,
@@ -42,7 +52,7 @@ public struct MountOptions: Codable, Equatable, Sendable {
     )
 
     public init(
-        backend: FuseBackend = .nfs,
+        backend: FuseBackend = .recommendedDefault,
         enableNFC: Bool = true,
         noAppleDouble: Bool = true,
         enableNamedAttr: Bool = true,
@@ -65,10 +75,9 @@ public struct MountOptions: Codable, Equatable, Sendable {
         self.rwSizeBytes = rwSizeBytes
     }
 
-    // Custom Codable decoding so saved settings from v1 without rwSizeBytes upgrade seamlessly
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.backend = try c.decodeIfPresent(FuseBackend.self, forKey: .backend) ?? .nfs
+        self.backend = try c.decodeIfPresent(FuseBackend.self, forKey: .backend) ?? .recommendedDefault
         self.enableNFC = try c.decodeIfPresent(Bool.self, forKey: .enableNFC) ?? true
         self.noAppleDouble = try c.decodeIfPresent(Bool.self, forKey: .noAppleDouble) ?? true
         self.enableNamedAttr = try c.decodeIfPresent(Bool.self, forKey: .enableNamedAttr) ?? true
@@ -96,14 +105,17 @@ public struct MountOptions: Codable, Equatable, Sendable {
 
         let safeVolName = Self.sanitizeVolumeNameForMountOption(volumeName)
         opts.append("volname=\(safeVolName)")
-
-        let trimmedLocation = location.trimmingCharacters(in: .whitespacesAndNewlines)
-        opts.append("location=\(trimmedLocation.isEmpty ? "127.0.0.1" : trimmedLocation)")
         opts.append("backend=\(backend.rawValue)")
 
-        // Set 1 MiB NFSv4 read/write chunk size instead of macOS default 32 KiB to saturate USB3 HDD/SSD bandwidth
-        let clampedRWSize = max(65_536, rwSizeBytes)
-        opts.append("rwsize=\(clampedRWSize)")
+        // Only loopback network backends (nfs/smb) use location and NFS rwsize
+        if backend != .fskit {
+            let trimmedLocation = location.trimmingCharacters(in: .whitespacesAndNewlines)
+            opts.append("location=\(trimmedLocation.isEmpty ? "127.0.0.1" : trimmedLocation)")
+            if backend == .nfs {
+                let clampedRWSize = max(65_536, rwSizeBytes)
+                opts.append("rwsize=\(clampedRWSize)")
+            }
+        }
 
         if allowOther {
             opts.append("allow_other")
@@ -112,15 +124,13 @@ public struct MountOptions: Codable, Equatable, Sendable {
             opts.append("nfc")
         }
         if enableNamedAttr {
-            // CRITICAL: ntfs-3g defaults to streams_interface=none on macOS unless explicitly enabled;
-            // pairing namedattr with streams_interface=openxattr avoids Finder error 100093 (ENOATTR).
+            // Pair namedattr with streams_interface=openxattr to prevent Finder error 100093 (ENOATTR).
             opts.append("streams_interface=openxattr")
             opts.append("namedattr")
             if noAppleDouble {
                 opts.append("noappledouble")
             }
         } else {
-            // When namedattr is disabled, allow AppleDouble fallback so Finder copyfile() doesn't fail with EPERM.
             opts.append("streams_interface=none")
             opts.append("nonamedattr")
         }

@@ -104,6 +104,13 @@ public struct NTFSMountController: Sendable {
 
         let runtime = try runtimeLocator.locateOrThrow()
 
+        if options.backend == .fskit {
+            let fskitStatus = EnvironmentChecker.checkFSKitExtensionStatus()
+            if fskitStatus != .ready {
+                throw BuddyError.fskitExtensionNotReady(fskitStatus)
+            }
+        }
+
         // Determine mount point under /Volumes/
         let mountOut = await runner.run(executable: "/sbin/mount", arguments: [], environment: nil)
         let currentMountPoints = Set(
